@@ -1145,10 +1145,12 @@ func (app *App) handleNonStreamResponse(w http.ResponseWriter, resp *http.Respon
 
 	if resp.StatusCode != 200 {
 		// Pass through error
+		statusCode := upstreamErrorStatusCode(resp.StatusCode, respBody)
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
+		w.WriteHeader(statusCode)
 		w.Write(respBody)
 		if adminEntry != nil {
+			adminEntry.StatusCode = statusCode
 			adminEntry.ResponseDownstream, adminEntry.ResponseImages = sanitizeJSONForAdminLog(respBody)
 		}
 		return
@@ -1220,6 +1222,16 @@ func (app *App) handleNonStreamResponse(w http.ResponseWriter, resp *http.Respon
 		log.Printf("[Slow NonStream] total=%v read=%v unmarshal=%v stripThought=%v normalize=%v convert=%v marshal=%v write=%v output=%s",
 			total, readDur, unmarshalDur, removeThoughtDur, normalizeDur, convertDur, marshalDur, writeDur, outputMode)
 	}
+}
+
+func upstreamErrorStatusCode(statusCode int, body []byte) int {
+	if statusCode == http.StatusBadGateway {
+		text := strings.ToLower(string(body))
+		if strings.Contains(text, "content blocked: 451") && strings.Contains(text, "image_unsafe") {
+			return http.StatusUnavailableForLegalReasons
+		}
+	}
+	return statusCode
 }
 
 func (app *App) handleStreamResponse(w http.ResponseWriter, resp *http.Response, outputMode string, req *http.Request, adminEntry *adminLogEntry) {

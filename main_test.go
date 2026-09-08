@@ -507,6 +507,21 @@ func TestHandleNonStreamResponse_OutputURL_R2FailureStillFailOpen(t *testing.T) 
 	}
 }
 
+func TestHandleNonStreamResponse_ContentBlocked451(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`content blocked: 451 {"error_code":"image_unsafe","message":"The generated images appear to be unsafe."}`)),
+	}
+	rr := httptest.NewRecorder()
+
+	(&App{}).handleNonStreamResponse(rr, resp, "", httptest.NewRequest(http.MethodPost, "http://localhost", nil), nil)
+
+	if rr.Code != http.StatusUnavailableForLegalReasons {
+		t.Fatalf("status=%d want=%d body=%s", rr.Code, http.StatusUnavailableForLegalReasons, rr.Body.String())
+	}
+}
+
 func (t *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.mu.Lock()
 	t.lastURL = req.URL.String()
