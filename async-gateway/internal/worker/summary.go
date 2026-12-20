@@ -10,8 +10,9 @@ import (
 const noImageMessage = "upstream returned no image"
 
 type SummaryError struct {
-	Code    string
-	Message string
+	Code         string
+	Message      string
+	knownNoImage bool
 }
 
 func (e *SummaryError) Error() string {
@@ -22,10 +23,13 @@ func (e *SummaryError) Error() string {
 }
 
 type responseEnvelope struct {
-	ResponseID    string              `json:"responseId"`
-	ModelVersion  string              `json:"modelVersion"`
-	UsageMetadata map[string]any      `json:"usageMetadata"`
-	Candidates    []responseCandidate `json:"candidates"`
+	ResponseID     string              `json:"responseId"`
+	ModelVersion   string              `json:"modelVersion"`
+	UsageMetadata  map[string]any      `json:"usageMetadata"`
+	Candidates     []responseCandidate `json:"candidates"`
+	PromptFeedback struct {
+		BlockReason string `json:"blockReason"`
+	} `json:"promptFeedback"`
 }
 
 type responseCandidate struct {
@@ -94,16 +98,14 @@ func extractGeminiResultSummary(body []byte) (*domain.ResultSummary, *SummaryErr
 		return summary, nil
 	}
 
-	if summary.TextSummary != "" {
-		return nil, &SummaryError{
-			Code:    "upstream_error",
-			Message: summary.TextSummary,
-		}
+	message := summary.TextSummary
+	if message == "" {
+		message = noImageMessage
 	}
-
 	return nil, &SummaryError{
-		Code:    "upstream_error",
-		Message: noImageMessage,
+		Code:         "upstream_error",
+		Message:      message,
+		knownNoImage: envelope.Candidates != nil || envelope.PromptFeedback.BlockReason != "",
 	}
 }
 
@@ -146,7 +148,8 @@ func extractOpenAIImageResultSummary(body []byte) (*domain.ResultSummary, *Summa
 	}
 
 	return nil, &SummaryError{
-		Code:    "upstream_error",
-		Message: noImageMessage,
+		Code:         "upstream_error",
+		Message:      noImageMessage,
+		knownNoImage: envelope.Data != nil,
 	}
 }

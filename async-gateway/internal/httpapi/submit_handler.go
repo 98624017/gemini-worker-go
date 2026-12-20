@@ -6,14 +6,17 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 	"banana-async-gateway/internal/queue"
 	"banana-async-gateway/internal/security"
+	"banana-async-gateway/internal/store"
 	"banana-async-gateway/internal/validation"
 )
 
@@ -22,7 +25,7 @@ const defaultPayloadTTL = 6 * time.Hour
 type submitRepository interface {
 	CreateAcceptedTask(ctx context.Context, task *domain.Task, payload *domain.TaskPayload) error
 	MarkQueued(ctx context.Context, taskID string) error
-	FinishFailed(ctx context.Context, taskID, errorCode, errorMessage string) error
+	FailSubmission(ctx context.Context, taskID, errorCode, errorMessage string) error
 }
 
 type submitQueueItem = queue.TaskItem
@@ -35,6 +38,7 @@ type SubmitHandler struct {
 	repo              submitRepository
 	queue             submitQueue
 	ownerHashSecret   string
+	authority         *parenttask.Client
 	encryptionKey     []byte
 	retryAfterSeconds int
 	payloadTTL        time.Duration
@@ -52,6 +56,7 @@ func NewSubmitHandler(cfg config.Config, repo submitRepository, taskQueue submit
 		repo:              repo,
 		queue:             taskQueue,
 		ownerHashSecret:   cfg.OwnerHashSecret,
+		authority:         parenttask.New(cfg),
 		encryptionKey:     encryptionKey,
 		retryAfterSeconds: cfg.TaskPollRetryAfterSec,
 		payloadTTL:        defaultPayloadTTL,
@@ -68,62 +73,119 @@ func (h *SubmitHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ownerHash, err := security.DeriveOwnerHash(h.ownerHashSecret, r.Header.Get("Authorization"))
+	h.enqueue(w, r, validated.AuthorizationHeader, validated.Model, validated.RequestBodyJSON, domain.RequestProtocolGeminiGenerateContent)
+}
+
+func writeTaskAuthorizationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, parenttask.ErrKeyExpired) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeError(w, http.StatusUnauthorized, parenttask.KeyExpiredCode, parenttask.ErrKeyExpired.Error())
+		return
+	}
+	if errors.Is(err, parenttask.ErrDenied) {
+		writeError(w, http.StatusUnauthorized, "auth_failed", "task authorization denied")
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, "authorization_unavailable", "task authorization unavailable")
+}
+
+func (h *SubmitHandler) enqueue(w http.ResponseWriter, r *http.Request, auth, model string, body []byte, protocol domain.RequestProtocol) {
+	ownerHash, err := security.DeriveOwnerHash(h.ownerHashSecret, auth)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "missing_api_key", err.Error())
 		return
 	}
-
-	authCiphertext, err := security.EncryptAuthorization(validated.AuthorizationHeader, h.encryptionKey)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unknown_error", fmt.Sprintf("encrypt authorization: %v", err))
-		return
-	}
-
 	now := h.now().UTC()
 	taskID := h.newTaskID(now)
-	task := &domain.Task{
-		ID:           taskID,
-		Status:       domain.TaskStatusAccepted,
-		Model:        validated.Model,
-		OwnerHash:    ownerHash,
-		RequestPath:  r.URL.Path,
-		RequestQuery: r.URL.RawQuery,
-	}
-	payload := &domain.TaskPayload{
-		TaskID:             taskID,
-		RequestBodyJSON:    validated.RequestBodyJSON,
-		ForwardHeaders:     extractForwardHeaders(r.Header),
-		AuthorizationCrypt: authCiphertext,
-		ExpiresAt:          now.Add(h.payloadTTL),
-	}
+	task := &domain.Task{ID: taskID, Status: domain.TaskStatusAccepted, Model: model, RequestProtocol: protocol, OwnerHash: ownerHash,
+		RequestPath: r.URL.Path, RequestQuery: r.URL.RawQuery}
+	payload := &domain.TaskPayload{TaskID: taskID, RequestBodyJSON: body, ForwardHeaders: extractForwardHeaders(r.Header), ExpiresAt: now.Add(h.payloadTTL)}
 
+	if h.authority != nil {
+		task.OwnerHash, err = h.authority.Register(r.Context(), auth, task, payload)
+		if err != nil {
+			writeTaskAuthorizationError(w, err)
+			return
+		}
+	}
+	cancelGrant := true
+	if parenttask.IsManaged(task) {
+		auth = parenttask.GrantAuthorization
+		defer func() {
+			if cancelGrant {
+				if err := h.authority.Cancel(r.Context(), taskID); err != nil {
+					log.Printf("event=grant_cancellation_pending task_id=%s", taskID)
+				}
+			}
+		}()
+	}
+	payload.AuthorizationCrypt, err = security.EncryptAuthorization(auth, h.encryptionKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unknown_error", "cannot protect task authorization")
+		return
+	}
 	if err := h.repo.CreateAcceptedTask(r.Context(), task, payload); err != nil {
-		writeError(w, http.StatusInternalServerError, "persist_failed", fmt.Sprintf("persist accepted task: %v", err))
+		if errors.Is(err, store.ErrAdmissionUnknown) {
+			cancelGrant = h.failBeforeDispatch(w, r.Context(), taskID, "persist_failed", "cannot confirm task admission")
+			if !cancelGrant {
+				return
+			}
+		}
+		writeError(w, http.StatusInternalServerError, "persist_failed", "cannot persist accepted task")
 		return
 	}
-
+	// 任务已持久化。只有确认本次清理生效，才可撤销可能被恢复器接手的授权。
+	cancelGrant = false
+	if parenttask.IsManaged(task) {
+		if err := h.authority.Accept(r.Context(), taskID); err != nil {
+			cancelGrant = h.failBeforeDispatch(w, r.Context(), taskID, "authorization_unavailable", "task was not queued")
+			if cancelGrant {
+				writeTaskAuthorizationError(w, err)
+			}
+			return
+		}
+	}
 	if err := h.repo.MarkQueued(r.Context(), taskID); err != nil {
-		writeError(w, http.StatusInternalServerError, "persist_failed", fmt.Sprintf("mark queued: %v", err))
+		cancelGrant = h.failBeforeDispatch(w, r.Context(), taskID, "persist_failed", "cannot mark task queued")
+		if cancelGrant {
+			writeError(w, http.StatusInternalServerError, "persist_failed", "cannot mark task queued")
+		}
 		return
 	}
-
 	if !h.queue.TryEnqueue(submitQueueItem{TaskID: taskID}) {
-		_ = h.repo.FinishFailed(r.Context(), taskID, "queue_full", "local task queue is full")
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", h.retryAfterSeconds))
-		writeError(w, http.StatusServiceUnavailable, "queue_full", "local task queue is full")
+		cancelGrant = h.failBeforeDispatch(w, r.Context(), taskID, "queue_full", "local task queue is full")
+		if cancelGrant {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", h.retryAfterSeconds))
+			writeError(w, http.StatusServiceUnavailable, "queue_full", "local task queue is full")
+		}
 		return
 	}
-
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"id":          taskID,
 		"object":      "image.task",
-		"model":       validated.Model,
+		"model":       model,
 		"created_at":  now.Unix(),
 		"status":      string(domain.TaskStatusAccepted),
 		"polling_url": "/v1/tasks/" + taskID,
 		"content_url": "/v1/tasks/" + taskID + "/content",
 	})
+}
+
+func (h *SubmitHandler) failBeforeDispatch(w http.ResponseWriter, ctx context.Context, id, code, message string) bool {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := h.repo.FailSubmission(cleanup, id, code, message)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, store.ErrTaskNotFound) {
+		log.Printf("event=failed_task_cleanup_pending task_id=%s code=%s err=%v", id, code, err)
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"id": id, "polling_url": "/v1/tasks/" + id,
+		"error": map[string]string{"code": "admission_unknown", "message": "check the original task before resubmitting"},
+	})
+	return false
 }
 
 func (h *SubmitHandler) writeValidationError(w http.ResponseWriter, err error) {

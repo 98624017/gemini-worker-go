@@ -291,6 +291,7 @@ func makeSubmitBody(prompt string) map[string]any {
 type submitRepositoryStub struct {
 	createErr        error
 	markQueuedErr    error
+	cleanupErr       error
 	createdTask      *domain.Task
 	createdPayload   *domain.TaskPayload
 	markQueuedID     string
@@ -315,7 +316,10 @@ func (s *submitRepositoryStub) MarkQueued(_ context.Context, taskID string) erro
 	return nil
 }
 
-func (s *submitRepositoryStub) FinishFailed(_ context.Context, taskID, errorCode, _ string) error {
+func (s *submitRepositoryStub) FailSubmission(_ context.Context, taskID, errorCode, _ string) error {
+	if s.cleanupErr != nil {
+		return s.cleanupErr
+	}
 	s.finishFailedID = taskID
 	s.finishFailedCode = errorCode
 	return nil

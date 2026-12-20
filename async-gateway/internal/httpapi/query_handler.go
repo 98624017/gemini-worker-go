@@ -16,6 +16,7 @@ import (
 	taskcache "banana-async-gateway/internal/cache"
 	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 	taskratelimit "banana-async-gateway/internal/ratelimit"
 	"banana-async-gateway/internal/security"
 	"banana-async-gateway/internal/store"
@@ -43,6 +44,7 @@ type QueryHandler struct {
 	cache             *taskcache.TaskCache
 	limiter           *taskratelimit.Limiter
 	ownerHashSecret   string
+	authority         *parenttask.Client
 	retryAfterSeconds int
 	now               func() time.Time
 }
@@ -53,7 +55,7 @@ func NewQueryHandler(cfg config.Config, repo queryRepository, cache *taskcache.T
 	}
 	if limiter == nil {
 		limiter = taskratelimit.NewLimiter(taskratelimit.Config{
-			RefillInterval: time.Duration(cfg.TaskPollRetryAfterSec) * time.Second,
+			RefillInterval: cfg.EffectiveTaskPollRefill(),
 			Burst:          cfg.EffectiveTaskPollBurst(),
 		})
 	}
@@ -63,6 +65,7 @@ func NewQueryHandler(cfg config.Config, repo queryRepository, cache *taskcache.T
 		cache:             cache,
 		limiter:           limiter,
 		ownerHashSecret:   cfg.OwnerHashSecret,
+		authority:         parenttask.New(cfg),
 		retryAfterSeconds: cfg.TaskPollRetryAfterSec,
 		now:               time.Now,
 	}
@@ -217,10 +220,18 @@ func (h *QueryHandler) BatchGetTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *QueryHandler) authorize(w http.ResponseWriter, r *http.Request) (string, bool) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	ownerHash, err := security.DeriveOwnerHash(h.ownerHashSecret, r.Header.Get("Authorization"))
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "missing_api_key", err.Error())
 		return "", false
+	}
+	if h.authority != nil {
+		ownerHash, err = h.authority.Authorize(r.Context(), r.Header.Get("Authorization"))
+		if err != nil {
+			writeTaskAuthorizationError(w, err)
+			return "", false
+		}
 	}
 	return ownerHash, true
 }
@@ -517,6 +528,21 @@ func extractTaskIDFromContentPath(path string) string {
 }
 
 func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		if ip := strings.TrimSpace(parts[0]); ip != "" {
+			if host, _, err := net.SplitHostPort(ip); err == nil && host != "" {
+				return host
+			}
+			return ip
+		}
+	}
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+		if host, _, err := net.SplitHostPort(xrip); err == nil && host != "" {
+			return host
+		}
+		return xrip
+	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
 		return host

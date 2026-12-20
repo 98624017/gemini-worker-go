@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -40,6 +41,25 @@ func TestCreateAcceptedTask(t *testing.T) {
 
 	if err := repo.CreateAcceptedTask(context.Background(), task, payload); err != nil {
 		t.Fatalf("CreateAcceptedTask() error = %v", err)
+	}
+}
+
+func TestCreateAcceptedTaskCommitAcknowledgementLost(t *testing.T) {
+	t.Parallel()
+	repo, mock := newRepositoryForTest(t)
+	task, payload := makeAcceptedFixture(t)
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(insertTaskSQL)).
+		WithArgs(task.ID, task.Status, task.Model, task.OwnerHash, task.RequestPath, task.RequestQuery, task.RequestProtocol).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	mock.ExpectExec(regexp.QuoteMeta(insertTaskPayloadSQL)).
+		WithArgs(payload.TaskID, payload.RequestBodyJSON, payload.ForwardHeaders, payload.AuthorizationCrypt, payload.ExpiresAt).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	lost := errors.New("connection closed while waiting for commit")
+	mock.ExpectCommit().WillReturnError(lost)
+	err := repo.CreateAcceptedTask(context.Background(), task, payload)
+	if !errors.Is(err, ErrAdmissionUnknown) || !errors.Is(err, lost) {
+		t.Fatalf("commit outcome or cause lost: %v", err)
 	}
 }
 
@@ -128,7 +148,7 @@ func TestMarkRunning(t *testing.T) {
 	repo, mock := newRepositoryForTest(t)
 	heartbeatAt := time.Date(2026, 3, 19, 4, 5, 6, 0, time.UTC)
 	mock.ExpectExec(regexp.QuoteMeta(markRunningSQL)).
-		WithArgs("task-1", "worker-1", heartbeatAt).
+		WithArgs("task-1", repo.instance+"worker-1", heartbeatAt, repo.instance+RecoveryWorkerID).
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
 	if err := repo.MarkRunning(context.Background(), "task-1", "worker-1", heartbeatAt); err != nil {
@@ -152,10 +172,10 @@ func TestFinishSucceeded(t *testing.T) {
 	}
 
 	mock.ExpectExec(regexp.QuoteMeta(finishSucceededSQL)).
-		WithArgs("task-1", summaryJSON).
+		WithArgs("task-1", summaryJSON, repo.instance+"worker-1").
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	if err := repo.FinishSucceeded(context.Background(), "task-1", summary); err != nil {
+	if err := repo.FinishSucceeded(context.Background(), "task-1", "worker-1", summary); err != nil {
 		t.Fatalf("FinishSucceeded() error = %v", err)
 	}
 }
@@ -167,10 +187,10 @@ func TestFinishFailed(t *testing.T) {
 
 	repo, mock := newRepositoryForTest(t)
 	mock.ExpectExec(regexp.QuoteMeta(finishFailedSQL)).
-		WithArgs("task-1", "upstream_error", "newapi failed").
+		WithArgs("task-1", "upstream_error", "newapi failed", repo.instance+"worker-1").
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	if err := repo.FinishFailed(context.Background(), "task-1", "upstream_error", "newapi failed"); err != nil {
+	if err := repo.FinishFailed(context.Background(), "task-1", "worker-1", "upstream_error", "newapi failed"); err != nil {
 		t.Fatalf("FinishFailed() error = %v", err)
 	}
 }
@@ -182,10 +202,10 @@ func TestMarkUncertain(t *testing.T) {
 
 	repo, mock := newRepositoryForTest(t)
 	mock.ExpectExec(regexp.QuoteMeta(markUncertainSQL)).
-		WithArgs("task-1", "upstream_transport_uncertain", "connection dropped after request dispatch").
+		WithArgs("task-1", "upstream_transport_uncertain", "connection dropped after request dispatch", repo.instance+"worker-1").
 		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 
-	if err := repo.MarkUncertain(context.Background(), "task-1", "upstream_transport_uncertain", "connection dropped after request dispatch"); err != nil {
+	if err := repo.MarkUncertain(context.Background(), "task-1", "worker-1", "upstream_transport_uncertain", "connection dropped after request dispatch"); err != nil {
 		t.Fatalf("MarkUncertain() error = %v", err)
 	}
 }
@@ -196,16 +216,16 @@ func TestMarkDispatchedRunningUncertain(t *testing.T) {
 	assertSQLContains(t, markDispatchedRunningUncertainSQL, "request_dispatched_at IS NOT NULL")
 
 	repo, mock := newRepositoryForTest(t)
-	mock.ExpectExec(regexp.QuoteMeta(markDispatchedRunningUncertainSQL)).
-		WithArgs("gateway_shutdown_uncertain", "gateway shutdown grace period elapsed before task completion").
-		WillReturnResult(pgxmock.NewResult("UPDATE", 2))
+	mock.ExpectQuery(regexp.QuoteMeta(markDispatchedRunningUncertainSQL)).
+		WithArgs("gateway_shutdown_uncertain", "gateway shutdown grace period elapsed before task completion", repo.instance+"%", "parent:%").
+		WillReturnRows(mock.NewRows([]string{"task_id"}).AddRow("img_one").AddRow("img_two"))
 
 	rows, err := repo.MarkDispatchedRunningUncertain(context.Background(), "gateway_shutdown_uncertain", "gateway shutdown grace period elapsed before task completion")
 	if err != nil {
 		t.Fatalf("MarkDispatchedRunningUncertain() error = %v", err)
 	}
-	if rows != 2 {
-		t.Fatalf("MarkDispatchedRunningUncertain() rows = %d, want %d", rows, 2)
+	if len(rows) != 2 || rows[0] != "img_one" || rows[1] != "img_two" {
+		t.Fatalf("unexpected report IDs: %v", rows)
 	}
 }
 
@@ -399,6 +419,7 @@ func TestFindRecoverableTasks(t *testing.T) {
 	t.Parallel()
 
 	assertSQLContains(t, findRecoverableTasksSQL, "t.heartbeat_at < $1")
+	assertSQLContains(t, findRecoverableTasksSQL, "t.updated_at < $1")
 	assertSQLNotContains(t, findRecoverableTasksSQL, "OR t.request_dispatched_at IS NOT NULL")
 
 	repo, mock := newRepositoryForTest(t)
@@ -428,6 +449,19 @@ func TestFindRecoverableTasks(t *testing.T) {
 	}
 	if items[0].Task.RequestProtocol != domain.RequestProtocolGeminiGenerateContent {
 		t.Fatalf("recoverable task request protocol = %q, want %q", items[0].Task.RequestProtocol, domain.RequestProtocolGeminiGenerateContent)
+	}
+}
+
+func TestClaimRecoveryDistinguishesConcurrentChange(t *testing.T) {
+	repo, mock := newRepositoryForTest(t)
+	task, _ := makeAcceptedFixture(t)
+	for _, count := range []int64{1, 0} {
+		mock.ExpectExec(regexp.QuoteMeta(claimRecoverySQL)).WithArgs(task.ID, task.Status, task.UpdatedAt, task.RequestDispatchedAt, task.HeartbeatAt, repo.instance+RecoveryWorkerID, task.WorkerID).
+			WillReturnResult(pgxmock.NewResult("UPDATE", count))
+		claimed, err := repo.ClaimRecovery(context.Background(), task)
+		if err != nil || claimed != (count == 1) {
+			t.Fatalf("expected %d claimed rows, got %v, err=%v", count, claimed, err)
+		}
 	}
 }
 

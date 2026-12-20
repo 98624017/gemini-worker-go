@@ -2,14 +2,18 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 	"banana-async-gateway/internal/security"
 )
 
@@ -28,6 +32,9 @@ func TestForwarderPreservesPathQueryBodyAndAuthorization(t *testing.T) {
 	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !dispatched.Load() {
+			t.Error("network write started before the dispatch marker was durable")
+		}
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
 		gotAuth = r.Header.Get("Authorization")
@@ -69,6 +76,21 @@ func TestForwarderPreservesPathQueryBodyAndAuthorization(t *testing.T) {
 	}
 	if outcome.Summary == nil || len(outcome.Summary.ImageURLs) != 1 {
 		t.Fatalf("expected success summary, got %#v", outcome.Summary)
+	}
+}
+
+func TestForwarderStopsBeforeNetworkWhenMarkerFails(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+	}))
+	defer server.Close()
+	task, payload := makeForwardFixture(t)
+	_, err := newForwarderForTest(t, server.URL).Forward(context.Background(), task, payload, func(context.Context) error {
+		return context.DeadlineExceeded
+	})
+	if err == nil || calls.Load() != 0 {
+		t.Fatalf("marker failure: err=%v upstream calls=%d", err, calls.Load())
 	}
 }
 
@@ -226,6 +248,180 @@ func newForwarderForTest(t *testing.T, baseURL string) *Forwarder {
 		encryptionKey:  key,
 		requestTimeout: 5 * time.Second,
 	}
+}
+
+func TestManagedForwarderKeepsSingle502Uncertain(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != parenttask.GrantAuthorization || r.Header.Get("X-Banana-Signature") == "" {
+			t.Error("missing signed service dispatch")
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if string(raw) != "{\"a\":1,\"b\":2}" {
+			t.Errorf("noncanonical JSONB body %s", raw)
+		}
+		http.Error(w, "accepted but unavailable", 502)
+	}))
+	defer server.Close()
+	f, task, p := makeManagedForwardFixture(t, server.URL)
+	p.RequestBodyJSON = []byte("{\"b\":2, \"a\":1}")
+	out, err := f.Forward(context.Background(), task, p, func(context.Context) error { return nil })
+	if err != nil || !out.TransportUncertain || calls.Load() != 1 {
+		t.Fatalf("err=%v out=%v calls=%d", err, out, calls.Load())
+	}
+}
+
+func TestManagedForwarderCancelsGrantWhenRequestWasNotWritten(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelStatus  int
+		wantCode      string
+		wantUncertain bool
+	}{
+		{"confirmed cancellation", http.StatusOK, "upstream_error", false},
+		{"unconfirmed cancellation", http.StatusServiceUnavailable, "upstream_transport_uncertain", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cancelCalls atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/internal/parent-task" || r.Header.Get("X-Banana-Task-ID") != "task-1" {
+					t.Errorf("unexpected request: path=%s task=%s", r.URL.Path, r.Header.Get("X-Banana-Task-ID"))
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || !strings.Contains(string(body), `"action":"cancel"`) {
+					t.Errorf("expected cancellation request, body=%s err=%v", body, err)
+				}
+				cancelCalls.Add(1)
+				if tc.cancelStatus != http.StatusOK {
+					w.WriteHeader(tc.cancelStatus)
+					return
+				}
+				io.WriteString(w, `{"success":true,"data":{"kind":"managed","token_id":3,"version":1,"state":"cancelled"}}`)
+			}))
+			defer api.Close()
+			f, task, payload := makeManagedForwardFixture(t, api.URL)
+			f.client.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("dial failed")
+			})
+
+			out, err := f.Forward(context.Background(), task, payload, func(context.Context) error { return nil })
+			if err != nil || out.ErrorCode != tc.wantCode || out.TransportUncertain != tc.wantUncertain || cancelCalls.Load() != 1 {
+				t.Fatalf("out=%+v err=%v cancel calls=%d", out, err, cancelCalls.Load())
+			}
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestManagedForwarderDistinguishesMissingImagesFromUnknownResults(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol domain.RequestProtocol
+		body     string
+		message  string
+	}{
+		{"safety", domain.RequestProtocolGeminiGenerateContent, `{"candidates":[{"finishReason":"IMAGE_SAFETY","content":{"parts":[{"text":"blocked by safety policy"}]}}]}`, "blocked by safety policy"},
+		{"blocked prompt", domain.RequestProtocolGeminiGenerateContent, `{"promptFeedback":{"blockReason":"SAFETY"}}`, noImageMessage},
+		{"empty parts", domain.RequestProtocolGeminiGenerateContent, `{"candidates":[{"finishReason":"STOP","content":{"parts":[]}}]}`, noImageMessage},
+		{"empty images", domain.RequestProtocolOpenAIImageGeneration, `{"data":[]}`, noImageMessage},
+		{"truncated", domain.RequestProtocolGeminiGenerateContent, `{"candidates":[`, ""},
+		{"invalid data", domain.RequestProtocolOpenAIImageGeneration, `{"data":"invalid"}`, ""},
+		{"unrecognized", domain.RequestProtocolGeminiGenerateContent, `{"error":"unavailable"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, tc.body)
+			}))
+			defer api.Close()
+			f, task, payload := makeManagedForwardFixture(t, api.URL)
+			task.RequestProtocol = tc.protocol
+			out, err := f.Forward(context.Background(), task, payload, func(context.Context) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.message == "" {
+				if !out.TransportUncertain || out.ErrorCode != "upstream_transport_uncertain" {
+					t.Fatalf("expected uncertain, got %+v", out)
+				}
+			} else if out.TransportUncertain || out.ErrorCode != "upstream_error" || out.ErrorMessage != tc.message {
+				t.Fatalf("expected failure %q, got %+v", tc.message, out)
+			}
+		})
+	}
+}
+
+func TestManagedPreDispatchRejectionsRequireUnconsumedGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		cancellable bool
+		checks      int32
+		want        string
+	}{
+		{"balance", 402, true, 1, "insufficient_balance"},
+		{"price-or-expiry", 409, true, 1, "grant_denied"},
+		{"consumed", 409, false, 1, "upstream_transport_uncertain"},
+		{"unverified", 402, false, 1, "upstream_transport_uncertain"},
+		{"provider-payment", 402, false, 0, "upstream_error"},
+		{"provider-conflict", 409, false, 0, "upstream_error"},
+		{"provider-timeout", 408, false, 0, "upstream_transport_uncertain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var forwards, checks atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/internal/parent-task" {
+					checks.Add(1)
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !strings.Contains(string(body), `"action":"cancel"`) || r.Header.Get("X-Banana-Task-ID") != "task-1" || r.Header.Get("X-Banana-Signature") == "" {
+						t.Error("missing signed cancellation check on original task")
+					}
+					if tc.cancellable {
+						io.WriteString(w, `{"success":true,"data":{"kind":"managed","token_id":3,"version":1,"state":"cancelled"}}`)
+					} else if tc.status == 409 {
+						w.WriteHeader(403)
+						io.WriteString(w, `{"success":false,"code":"grant_denied"}`)
+					} else {
+						w.WriteHeader(503)
+					}
+					return
+				}
+				forwards.Add(1)
+				if tc.checks != 0 {
+					w.Header().Set("X-Banana-Result", "rejected")
+				}
+				http.Error(w, "local rejection", tc.status)
+			}))
+			defer api.Close()
+			f, task, payload := makeManagedForwardFixture(t, api.URL)
+			out, err := f.Forward(context.Background(), task, payload, func(context.Context) error { return nil })
+			if err != nil || out.TransportUncertain != (tc.want == "upstream_transport_uncertain") || out.ErrorCode != tc.want || forwards.Load() != 1 || checks.Load() != tc.checks {
+				t.Fatalf("out=%+v err=%v forwards=%d checks=%d", out, err, forwards.Load(), checks.Load())
+			}
+		})
+	}
+}
+
+func makeManagedForwardFixture(t *testing.T, baseURL string) (*Forwarder, *domain.Task, *domain.TaskPayload) {
+	t.Helper()
+	f, err := NewForwarder(config.Config{
+		NewAPIBaseURL: baseURL, ManagedTasksEnabled: true,
+		NewAPITaskSecret: strings.Repeat("x", 32), TaskPayloadEncryptionKey: forwarderTestKeyBase64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, payload := makeForwardFixture(t)
+	task.OwnerHash = "parent:example"
+	payload.ExpiresAt = time.Now().Add(time.Hour)
+	payload.AuthorizationCrypt, err = security.EncryptAuthorization(parenttask.GrantAuthorization, f.encryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, task, payload
 }
 
 func makeForwardFixture(t *testing.T) (*domain.Task, *domain.TaskPayload) {

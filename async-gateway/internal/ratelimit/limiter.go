@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const defaultRefillInterval = 3 * time.Second
+const defaultRefillInterval = 1 * time.Second
 
 type Config struct {
 	RefillInterval time.Duration

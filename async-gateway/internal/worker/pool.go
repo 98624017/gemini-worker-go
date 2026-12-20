@@ -12,6 +12,7 @@ import (
 
 	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 	"banana-async-gateway/internal/queue"
 	"banana-async-gateway/internal/store"
 )
@@ -22,11 +23,11 @@ type workerRepository interface {
 	GetTaskByID(ctx context.Context, taskID string) (*domain.Task, error)
 	GetTaskPayload(ctx context.Context, taskID string) (*domain.TaskPayload, error)
 	MarkRunning(ctx context.Context, taskID, workerID string, heartbeatAt time.Time) error
-	UpdateHeartbeat(ctx context.Context, taskID string, heartbeatAt time.Time) error
-	MarkRequestDispatched(ctx context.Context, taskID string, dispatchedAt time.Time) error
-	FinishSucceeded(ctx context.Context, taskID string, summary *domain.ResultSummary) error
-	FinishFailed(ctx context.Context, taskID, errorCode, errorMessage string) error
-	MarkUncertain(ctx context.Context, taskID, errorCode, errorMessage string) error
+	UpdateHeartbeat(ctx context.Context, taskID, workerID string, heartbeatAt time.Time) error
+	MarkRequestDispatched(ctx context.Context, taskID, workerID string, dispatchedAt time.Time) error
+	FinishSucceeded(ctx context.Context, taskID, workerID string, summary *domain.ResultSummary) error
+	FinishFailed(ctx context.Context, taskID, workerID, errorCode, errorMessage string) error
+	MarkUncertain(ctx context.Context, taskID, workerID, errorCode, errorMessage string) error
 }
 
 type workerQueue interface {
@@ -42,6 +43,7 @@ type taskForwarder interface {
 }
 
 type Pool struct {
+	authority         *parenttask.Client
 	logger            *log.Logger
 	repo              workerRepository
 	queue             workerQueue
@@ -75,6 +77,7 @@ func NewPool(cfg config.Config, logger *log.Logger, repo *store.Repository, task
 	}
 
 	return &Pool{
+		authority:         parenttask.New(cfg),
 		logger:            logger,
 		repo:              repo,
 		queue:             taskQueue,
@@ -161,7 +164,11 @@ func (p *Pool) processTaskWithWorker(ctx context.Context, item queue.TaskItem, w
 	}
 
 	now := p.currentTime()
-	if err := p.repo.MarkRunning(ctx, item.TaskID, p.resolveWorkerID(workerID), now); err != nil {
+	workerID = p.resolveWorkerID(workerID)
+	if err := p.repo.MarkRunning(ctx, item.TaskID, workerID, now); err != nil {
+		if errors.Is(err, store.ErrTaskNotFound) {
+			return nil // 其他实例已接手或该单已完成。
+		}
 		return fmt.Errorf("mark running: %w", err)
 	}
 
@@ -169,11 +176,16 @@ func (p *Pool) processTaskWithWorker(ctx context.Context, item queue.TaskItem, w
 	var heartbeatWG sync.WaitGroup
 	if p.heartbeatInterval > 0 {
 		heartbeatWG.Add(1)
-		go p.heartbeatLoop(ctx, item.TaskID, heartbeatStop, &heartbeatWG)
+		go p.heartbeatLoop(ctx, item.TaskID, workerID, heartbeatStop, &heartbeatWG)
 	}
 
+	dispatched := false
 	outcome, err := p.forwarder.Forward(ctx, task, payload, func(callbackCtx context.Context) error {
-		return p.repo.MarkRequestDispatched(callbackCtx, item.TaskID, p.currentTime())
+		if err := p.repo.MarkRequestDispatched(callbackCtx, item.TaskID, workerID, p.currentTime()); err != nil {
+			return err
+		}
+		dispatched = true
+		return nil
 	})
 
 	close(heartbeatStop)
@@ -182,16 +194,36 @@ func (p *Pool) processTaskWithWorker(ctx context.Context, item queue.TaskItem, w
 	if err != nil {
 		return fmt.Errorf("forward task: %w", err)
 	}
-	if outcome.TransportUncertain {
-		return p.repo.MarkUncertain(ctx, item.TaskID, outcome.ErrorCode, outcome.ErrorMessage)
+	status := domain.TaskStatusSucceeded
+	switch {
+	case outcome.TransportUncertain:
+		status = domain.TaskStatusUncertain
+		err = p.repo.MarkUncertain(ctx, item.TaskID, workerID, outcome.ErrorCode, outcome.ErrorMessage)
+	case outcome.ErrorCode != "":
+		status = domain.TaskStatusFailed
+		err = p.repo.FinishFailed(ctx, item.TaskID, workerID, outcome.ErrorCode, outcome.ErrorMessage)
+	default:
+		err = p.repo.FinishSucceeded(ctx, item.TaskID, workerID, outcome.Summary)
 	}
-	if outcome.ErrorCode != "" {
-		return p.repo.FinishFailed(ctx, item.TaskID, outcome.ErrorCode, outcome.ErrorMessage)
+	if err != nil {
+		return err
 	}
-	return p.repo.FinishSucceeded(ctx, item.TaskID, outcome.Summary)
+	if parenttask.IsManaged(task) {
+		// 解密或载荷检查在派发标记前失败。仅当前执行者成功写入终态后才可撤销。
+		if status == domain.TaskStatusFailed && !dispatched {
+			if err := p.authority.Cancel(ctx, task.ID); err != nil {
+				p.logger.Printf("event=grant_cancellation_pending task_id=%s", task.ID)
+				return nil
+			}
+		}
+		if err := p.authority.Report(ctx, task.ID, status, outcome.ErrorCode); err != nil {
+			p.logger.Printf("event=managed_task_report_unavailable task_id=%s", task.ID)
+		}
+	}
+	return nil
 }
 
-func (p *Pool) heartbeatLoop(ctx context.Context, taskID string, stop <-chan struct{}, wg *sync.WaitGroup) {
+func (p *Pool) heartbeatLoop(ctx context.Context, taskID, workerID string, stop <-chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	ticker := time.NewTicker(p.heartbeatInterval)
@@ -204,7 +236,7 @@ func (p *Pool) heartbeatLoop(ctx context.Context, taskID string, stop <-chan str
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := p.repo.UpdateHeartbeat(ctx, taskID, p.currentTime()); err != nil {
+			if err := p.repo.UpdateHeartbeat(ctx, taskID, workerID, p.currentTime()); err != nil {
 				p.logger.Printf("update heartbeat failed: task_id=%s err=%v", taskID, err)
 			}
 		}

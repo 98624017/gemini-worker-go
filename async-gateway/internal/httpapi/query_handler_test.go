@@ -338,6 +338,7 @@ func TestBatchGetTasksAllowsConfiguredBurstBeforeRateLimiting(t *testing.T) {
 			OwnerHashSecret:       "owner-secret",
 			TaskPollRetryAfterSec: 3,
 			TaskPollBurst:         3,
+			TaskPollRefillSec:     3,
 		},
 		repo,
 		taskcache.NewTaskCache(taskcache.Config{
@@ -942,4 +943,185 @@ func mustOwnerHash(t *testing.T) string {
 
 func timePtr(value time.Time) *time.Time {
 	return &value
+}
+
+func TestClientIPResolution(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		xrip       string
+		want       string
+	}{
+		{
+			name:       "fallback to remote addr with port",
+			remoteAddr: "192.0.2.1:5678",
+			want:       "192.0.2.1",
+		},
+		{
+			name:       "fallback to remote addr without port",
+			remoteAddr: "192.0.2.1",
+			want:       "192.0.2.1",
+		},
+		{
+			name:       "x-forwarded-for single ip",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.5",
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "x-forwarded-for multiple ips picks first",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.5, 10.0.0.2, 10.0.0.3",
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "x-forwarded-for with port strips port",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.5:8080, 10.0.0.2",
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "x-real-ip used when xff absent",
+			remoteAddr: "10.0.0.1:1234",
+			xrip:       "198.51.100.2",
+			want:       "198.51.100.2",
+		},
+		{
+			name:       "xff preferred over x-real-ip",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.5",
+			xrip:       "198.51.100.2",
+			want:       "203.0.113.5",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "/v1/tasks/t1", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.xrip != "" {
+				req.Header.Set("X-Real-IP", tc.xrip)
+			}
+			if got := clientIP(req); got != tc.want {
+				t.Fatalf("clientIP() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetTaskRateLimitSeparatedByForwardedIP(t *testing.T) {
+	t.Parallel()
+
+	repo := &queryRepositoryStub{
+		task: &domain.Task{
+			ID:        "task-1",
+			Status:    domain.TaskStatusRunning,
+			Model:     "gemini-3-pro-image-preview",
+			OwnerHash: mustOwnerHash(t),
+		},
+	}
+	handler, _ := newQueryHandlerForTest(t, repo)
+
+	req1 := httptest.NewRequest(http.MethodGet, "/v1/tasks/task-1", nil)
+	req1.Header.Set("Authorization", queryHandlerTestAuth)
+	req1.Header.Set("X-Forwarded-For", "203.0.113.1")
+	req1.RemoteAddr = "10.0.0.1:1234"
+	rec1 := httptest.NewRecorder()
+	handler.GetTask(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want %d", rec1.Code, http.StatusOK)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/tasks/task-1", nil)
+	req2.Header.Set("Authorization", queryHandlerTestAuth)
+	req2.Header.Set("X-Forwarded-For", "203.0.113.2")
+	req2.RemoteAddr = "10.0.0.1:1234"
+	rec2 := httptest.NewRecorder()
+	handler.GetTask(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second request from different IP status = %d, want %d", rec2.Code, http.StatusOK)
+	}
+
+	req3 := httptest.NewRequest(http.MethodGet, "/v1/tasks/task-1", nil)
+	req3.Header.Set("Authorization", queryHandlerTestAuth)
+	req3.Header.Set("X-Forwarded-For", "203.0.113.1")
+	req3.RemoteAddr = "10.0.0.1:1234"
+	rec3 := httptest.NewRecorder()
+	handler.GetTask(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("third request from first IP status = %d, want %d", rec3.Code, http.StatusTooManyRequests)
+	}
+}
+
+func TestBatchGetTasksDecoupledRefillAndGuidance(t *testing.T) {
+	t.Parallel()
+
+	repo := &queryRepositoryStub{
+		batchTasks: map[string]*domain.Task{
+			"task-1": {
+				ID:        "task-1",
+				Status:    domain.TaskStatusRunning,
+				Model:     "gemini-3-pro-image-preview",
+				OwnerHash: mustOwnerHash(t),
+			},
+		},
+	}
+	now := time.Unix(1773964800, 0).UTC()
+	handler := NewQueryHandler(
+		config.Config{
+			OwnerHashSecret:       "owner-secret",
+			TaskPollRetryAfterSec: 3,
+			TaskPollBurst:         2,
+			TaskPollRefillSec:     1,
+		},
+		repo,
+		taskcache.NewTaskCache(taskcache.Config{
+			Now: func() time.Time {
+				return now
+			},
+		}),
+		nil,
+	)
+
+	// 2 requests allowed by burst
+	for attempt := 1; attempt <= 2; attempt++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tasks/batch-get", strings.NewReader(`{"ids":["task-1"]}`))
+		req.Header.Set("Authorization", queryHandlerTestAuth)
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "127.0.0.1:1234"
+		rec := httptest.NewRecorder()
+		handler.BatchGetTasks(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d status = %d, want %d", attempt, rec.Code, http.StatusOK)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal error = %v", err)
+		}
+		if int(resp["next_poll_after_ms"].(float64)) != 3000 {
+			t.Fatalf("next_poll_after_ms = %v, want 3000", resp["next_poll_after_ms"])
+		}
+	}
+
+	// 3rd request rate limited, Retry-After should be 1s (governed by TaskPollRefillSec, not TaskPollRetryAfterSec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/tasks/batch-get", strings.NewReader(`{"ids":["task-1"]}`))
+	req.Header.Set("Authorization", queryHandlerTestAuth)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	handler.BatchGetTasks(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want %q (should reflect 1s refill, not 3s poll guidance)", rec.Header().Get("Retry-After"), "1")
+	}
 }

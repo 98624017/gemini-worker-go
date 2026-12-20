@@ -11,11 +11,12 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 	"banana-async-gateway/internal/security"
 )
 
@@ -27,6 +28,7 @@ type ForwardOutcome struct {
 }
 
 type Forwarder struct {
+	authority      *parenttask.Client
 	baseURL        string
 	client         *http.Client
 	encryptionKey  []byte
@@ -40,8 +42,9 @@ func NewForwarder(cfg config.Config) (*Forwarder, error) {
 	}
 
 	return &Forwarder{
+		authority:      parenttask.New(cfg),
 		baseURL:        strings.TrimRight(cfg.NewAPIBaseURL, "/"),
-		client:         &http.Client{Timeout: cfg.NewAPIRequestTimeout},
+		client:         &http.Client{Timeout: cfg.NewAPIRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		encryptionKey:  encryptionKey,
 		requestTimeout: cfg.NewAPIRequestTimeout,
 	}, nil
@@ -89,7 +92,19 @@ func (f *Forwarder) doForward(ctx context.Context, requestURL, authHeader string
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, requestURL, bytes.NewReader(payload.RequestBodyJSON))
+	body := payload.RequestBodyJSON
+	managed := parenttask.IsManaged(task)
+	if managed {
+		if authHeader != parenttask.GrantAuthorization || f.authority == nil || !payload.ExpiresAt.After(time.Now()) {
+			return ForwardOutcome{ErrorCode: "grant_denied", ErrorMessage: "task authorization unavailable or expired"}, false, nil
+		}
+		normalized, err := parenttask.CanonicalBody(body)
+		if err != nil {
+			return ForwardOutcome{ErrorCode: "invalid_request", ErrorMessage: "invalid stored task"}, false, nil
+		}
+		body = normalized
+	}
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, requestURL, bytes.NewReader(body))
 	if err != nil {
 		return ForwardOutcome{
 			ErrorCode:    "unknown_error",
@@ -101,31 +116,41 @@ func (f *Forwarder) doForward(ctx context.Context, requestURL, authHeader string
 	req.Header.Set("X-Banana-Task-ID", task.ID)
 	req.Header.Set("X-Banana-Async-Source", "local-gateway")
 	req.Header.Del("Content-Encoding")
+	if managed {
+		if err := f.authority.SignDispatch(req, task.ID, body); err != nil {
+			return ForwardOutcome{}, false, err
+		}
+	}
 
-	var (
-		wroteRequest bool
-		traceOnce    sync.Once
-	)
+	// 持久化派发意图之后才允许出站。即使此时退出，恢复也不会重复付费。
+	if onDispatched == nil {
+		return ForwardOutcome{}, false, errors.New("dispatch recorder required")
+	}
+	if err := onDispatched(requestCtx); err != nil {
+		return ForwardOutcome{}, false, fmt.Errorf("record dispatch: %w", err)
+	}
+	var wroteRequest atomic.Bool
 	trace := &httptrace.ClientTrace{
 		WroteRequest: func(httptrace.WroteRequestInfo) {
-			traceOnce.Do(func() {
-				wroteRequest = true
-				if onDispatched != nil {
-					_ = onDispatched(requestCtx)
-				}
-			})
+			wroteRequest.Store(true)
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 
 	resp, err := f.httpClient().Do(req)
 	if err != nil {
-		if wroteRequest {
+		if wroteRequest.Load() {
 			return ForwardOutcome{
 				ErrorCode:          "upstream_transport_uncertain",
 				ErrorMessage:       "connection to newapi broke after request dispatch; task result may be uncertain",
 				TransportUncertain: true,
 			}, false, nil
+		}
+		if managed {
+			if cancelErr := f.authority.Cancel(ctx, task.ID); cancelErr != nil {
+				return ForwardOutcome{ErrorCode: "upstream_transport_uncertain", ErrorMessage: "pre-dispatch failure could not be verified", TransportUncertain: true}, false, nil
+			}
+			return ForwardOutcome{ErrorCode: "upstream_error", ErrorMessage: "could not connect to newapi before request dispatch"}, false, nil
 		}
 		if isTimeoutError(err) {
 			return ForwardOutcome{}, true, nil
@@ -139,7 +164,7 @@ func (f *Forwarder) doForward(ctx context.Context, requestURL, authHeader string
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		if wroteRequest {
+		if managed || wroteRequest.Load() {
 			return ForwardOutcome{
 				ErrorCode:          "upstream_transport_uncertain",
 				ErrorMessage:       "connection to newapi broke after request dispatch; task result may be uncertain",
@@ -152,6 +177,22 @@ func (f *Forwarder) doForward(ctx context.Context, requestURL, authHeader string
 		}, false, nil
 	}
 
+	if managed && resp.Header.Get("X-Banana-Result") == "rejected" && (resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusConflict) {
+		// 仅当主库确认原授权未被消费，才能把这次拒绝归为派发前失败。
+		if err := f.authority.Cancel(ctx, task.ID); err != nil {
+			return ForwardOutcome{ErrorCode: "upstream_transport_uncertain", ErrorMessage: "task rejection could not be verified", TransportUncertain: true}, false, nil
+		}
+		if resp.StatusCode == http.StatusPaymentRequired {
+			return ForwardOutcome{ErrorCode: "insufficient_balance", ErrorMessage: "insufficient balance before dispatch"}, false, nil
+		}
+		return ForwardOutcome{ErrorCode: "grant_denied", ErrorMessage: "task authorization or pricing changed before dispatch"}, false, nil
+	}
+	if managed && (resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.Header.Get("X-Banana-Result") == "uncertain") {
+		return ForwardOutcome{ErrorCode: "upstream_transport_uncertain", ErrorMessage: "task acceptance is uncertain; check the original task", TransportUncertain: true}, false, nil
+	}
+	if managed && resp.StatusCode == http.StatusPaymentRequired {
+		return ForwardOutcome{ErrorCode: "upstream_error", ErrorMessage: "provider rejected the request"}, false, nil
+	}
 	if resp.StatusCode == http.StatusRequestTimeout {
 		return ForwardOutcome{}, true, nil
 	}
@@ -161,7 +202,8 @@ func (f *Forwarder) doForward(ctx context.Context, requestURL, authHeader string
 
 	summary, summaryErr := ExtractResultSummary(task.RequestProtocol, bodyBytes)
 	if summaryErr != nil {
-		if wroteRequest && strings.Contains(summaryErr.Message, "unexpected end of JSON input") {
+		// 已解析的无图结果是明确失败，受管任务的未知响应仍需核对原单。
+		if !summaryErr.knownNoImage && (managed || (wroteRequest.Load() && strings.Contains(summaryErr.Message, "unexpected end of JSON input"))) {
 			return ForwardOutcome{
 				ErrorCode:          "upstream_transport_uncertain",
 				ErrorMessage:       "connection to newapi broke after request dispatch; task result may be uncertain",

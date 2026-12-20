@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	taskcache "banana-async-gateway/internal/cache"
@@ -12,6 +13,7 @@ import (
 	"banana-async-gateway/internal/config"
 	"banana-async-gateway/internal/httpapi"
 	"banana-async-gateway/internal/metrics"
+	"banana-async-gateway/internal/parenttask"
 	"banana-async-gateway/internal/queue"
 	taskratelimit "banana-async-gateway/internal/ratelimit"
 	"banana-async-gateway/internal/recovery"
@@ -21,6 +23,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type taskRecovery interface {
+	Run(context.Context) error
+	Watch(context.Context)
+}
+
 type App struct {
 	cfg        config.Config
 	logger     *log.Logger
@@ -29,13 +36,16 @@ type App struct {
 	workers    *worker.Pool
 	submitGate *DrainingSubmitHandler
 	imageGate  *DrainingSubmitHandler
-	recovery   *recovery.Scanner
+	recovery   taskRecovery
 	cleaner    *cleanup.Cleaner
 	metrics    *metrics.Registry
 	bgCtx      context.Context
 	bgCancel   context.CancelFunc
+	startMu    sync.Mutex
+	recoveryWG sync.WaitGroup
 	pool       *pgxpool.Pool
 	repository *store.Repository
+	authority  *parenttask.Client
 }
 
 func New(cfg config.Config, logger *log.Logger) (*App, error) {
@@ -51,7 +61,7 @@ func New(cfg config.Config, logger *log.Logger) (*App, error) {
 	taskQueue := queue.NewMemoryQueue(cfg.MaxQueueSize)
 	queryCache := taskcache.NewTaskCache(taskcache.Config{})
 	queryLimiter := taskratelimit.NewLimiter(taskratelimit.Config{
-		RefillInterval: time.Duration(cfg.TaskPollRetryAfterSec) * time.Second,
+		RefillInterval: cfg.EffectiveTaskPollRefill(),
 		Burst:          cfg.EffectiveTaskPollBurst(),
 	})
 	submitHandler, err := httpapi.NewSubmitHandler(cfg, repository, taskQueue)
@@ -73,7 +83,8 @@ func New(cfg config.Config, logger *log.Logger) (*App, error) {
 		return nil, err
 	}
 	backgroundCtx, backgroundCancel := context.WithCancel(context.Background())
-	recoveryScanner := recovery.NewScanner(repository, taskQueue, recovery.Config{Logger: logger})
+	authority := parenttask.New(cfg)
+	recoveryScanner := recovery.NewScanner(repository, taskQueue, recovery.Config{Logger: logger, Authority: authority})
 	cleaner := cleanup.NewCleaner(repository, cleanup.Config{})
 	metricsRegistry := metrics.Default()
 
@@ -91,6 +102,7 @@ func New(cfg config.Config, logger *log.Logger) (*App, error) {
 		bgCancel:   backgroundCancel,
 		pool:       pool,
 		repository: repository,
+		authority:  authority,
 		server: &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: httpapi.NewRouter(logger, httpapi.Handlers{
@@ -107,10 +119,32 @@ func New(cfg config.Config, logger *log.Logger) (*App, error) {
 }
 
 func (a *App) ListenAndServe() error {
+	if err := a.startBackground(); err != nil {
+		return err
+	}
+	a.logger.Printf("async gateway listening on %s", a.cfg.ListenAddr)
+	return a.server.ListenAndServe()
+}
+
+func (a *App) startBackground() error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+	if a.bgCtx != nil && a.bgCtx.Err() != nil {
+		return http.ErrServerClosed
+	}
 	if a.recovery != nil {
-		if err := a.recovery.Run(context.Background()); err != nil {
+		err := a.recovery.Run(a.bgCtx)
+		if a.bgCtx.Err() != nil {
+			return http.ErrServerClosed
+		}
+		if err != nil {
 			return err
 		}
+		a.recoveryWG.Add(1)
+		go func() {
+			defer a.recoveryWG.Done()
+			a.recovery.Watch(a.bgCtx)
+		}()
 	}
 	if a.workers != nil {
 		a.workers.Start()
@@ -118,15 +152,26 @@ func (a *App) ListenAndServe() error {
 	if a.cleaner != nil && a.bgCtx != nil {
 		go a.cleaner.Run(a.bgCtx)
 	}
-	a.logger.Printf("async gateway listening on %s", a.cfg.ListenAddr)
-	return a.server.ListenAndServe()
+	return nil
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
-	err := runShutdown(ctx, a.logger, a.submitGate, a.workers, a.repository, a.server.Shutdown, a.imageGate)
+	for _, gate := range []*DrainingSubmitHandler{a.submitGate, a.imageGate} {
+		if gate != nil {
+			gate.StartDraining()
+		}
+	}
+	if a.logger != nil {
+		a.logger.Printf("event=shutdown_drain_started")
+	}
 	if a.bgCancel != nil {
 		a.bgCancel()
+		// 启动扫描可能尚未返回。等它退出或登记完后台任务，再关闭队列。
+		a.startMu.Lock()
+		a.recoveryWG.Wait()
+		a.startMu.Unlock()
 	}
+	err := runShutdown(ctx, a.logger, a.workers, a.repository, a.authority, a.server.Shutdown)
 	if a.pool != nil {
 		a.pool.Close()
 	}

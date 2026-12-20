@@ -1,0 +1,41 @@
+services:
+  new-api:
+    volumes:
+      - newapi-task-auth:/run/newapi-task
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        file=/run/newapi-task/secret
+        if [ ! -e "$$file" ]; then
+          tmp=$$(mktemp "$$file.XXXXXX")
+          trap 'rm -f "$$tmp"' EXIT
+          od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n' > "$$tmp"
+          test "$$(wc -c < "$$tmp")" -eq 64
+          chgrp 10001 "$$tmp"
+          chmod 0440 "$$tmp"
+          # 原子发布。另一实例已创建时沿用同一份密钥。
+          ln "$$tmp" "$$file" || test -f "$$file"
+          rm -f "$$tmp"
+          trap - EXIT
+        fi
+        key=$$(cat "$$file")
+        if [ "$${#key}" -ne 64 ] || ! printf '%s' "$$key" | grep -Eq '^[0-9a-fA-F]{64}$$'; then
+          echo "Invalid shared NewAPI task secret" >&2
+          exit 1
+        fi
+        if [ -n "$${NEWAPI_TASK_SECRET:-}" ] && [ "$$NEWAPI_TASK_SECRET" != "$$key" ]; then
+          echo "Conflicting NewAPI task secret" >&2
+          exit 1
+        fi
+        export NEWAPI_TASK_SECRET="$$key"
+        exec /new-api "$$@"
+      - new-api
+  gateway:
+    depends_on:
+      new-api:
+        condition: service_healthy
+    volumes:
+      - newapi-task-auth:/run/newapi-task:ro
+volumes:
+  newapi-task-auth: {}

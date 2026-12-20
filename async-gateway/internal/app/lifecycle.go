@@ -7,8 +7,12 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 )
 
 const forcedUncertainMessage = "gateway shutdown grace period elapsed before task completion"
@@ -19,7 +23,7 @@ type shutdownWorkers interface {
 }
 
 type shutdownRepository interface {
-	MarkDispatchedRunningUncertain(ctx context.Context, errorCode, errorMessage string) (int64, error)
+	MarkDispatchedRunningUncertain(ctx context.Context, errorCode, errorMessage string) ([]string, error)
 }
 
 type DrainingSubmitHandler struct {
@@ -58,40 +62,21 @@ func (h *DrainingSubmitHandler) StartDraining() {
 func runShutdown(
 	ctx context.Context,
 	logger *log.Logger,
-	submitGate *DrainingSubmitHandler,
 	workers shutdownWorkers,
 	repo shutdownRepository,
+	authority *parenttask.Client,
 	shutdownServer func(context.Context) error,
-	extraSubmitGates ...*DrainingSubmitHandler,
 ) error {
-	if submitGate != nil {
-		submitGate.StartDraining()
-	}
-	for _, gate := range extraSubmitGates {
-		if gate != nil {
-			gate.StartDraining()
-		}
-	}
-	if logger != nil {
-		logger.Printf("event=shutdown_drain_started")
-	}
-
 	if workers != nil {
 		workers.CloseQueue()
 		if err := workers.Shutdown(ctx); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				if repo != nil {
-					forceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					if logger != nil {
-						logger.Printf("event=shutdown_force_uncertain")
-					}
-					if _, forceErr := repo.MarkDispatchedRunningUncertain(forceCtx, "gateway_shutdown_uncertain", forcedUncertainMessage); forceErr != nil {
-						return forceErr
-					}
-				}
-			} else {
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				return err
+			}
+			if repo != nil {
+				if err := forceUncertain(repo, authority, logger); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -109,5 +94,28 @@ func runShutdown(
 	if err := shutdownServer(serverCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	return nil
+}
+
+func forceUncertain(repo shutdownRepository, authority *parenttask.Client, logger *log.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if logger != nil {
+		logger.Printf("event=shutdown_force_uncertain")
+	}
+	ids, err := repo.MarkDispatchedRunningUncertain(ctx, "gateway_shutdown_uncertain", forcedUncertainMessage)
+	if err != nil {
+		return err
+	}
+	// 宽限期已过，所有回执共享剩余时间，避免一条慢请求挡住其他任务。
+	var reports sync.WaitGroup
+	for _, id := range ids {
+		reports.Go(func() {
+			if err := authority.Report(ctx, id, domain.TaskStatusUncertain, ""); err != nil && logger != nil {
+				logger.Printf("event=managed_task_report_unavailable task_id=%s", id)
+			}
+		})
+	}
+	reports.Wait()
 	return nil
 }

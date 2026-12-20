@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"banana-async-gateway/internal/domain"
+	"banana-async-gateway/internal/parenttask"
 )
 
 var ErrTaskNotFound = errors.New("task not found")
+var ErrAdmissionUnknown = errors.New("task admission commit unconfirmed")
 
 type dbBeginner interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
@@ -25,7 +28,8 @@ type dbBeginner interface {
 }
 
 type Repository struct {
-	db dbBeginner
+	db       dbBeginner
+	instance string
 }
 
 type RecoverableTask struct {
@@ -34,7 +38,8 @@ type RecoverableTask struct {
 }
 
 const (
-	insertTaskSQL = `
+	RecoveryWorkerID = "recovery"
+	insertTaskSQL    = `
 INSERT INTO tasks (
 	task_id,
 	status,
@@ -59,6 +64,48 @@ UPDATE tasks
 SET status = 'queued',
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'accepted'
+  AND worker_id = ''
+  AND request_dispatched_at IS NULL
+  AND finished_at IS NULL
+`
+	failSubmissionSQL = `
+UPDATE tasks
+SET status = 'failed',
+	error_code = $2,
+	error_message = $3,
+	finished_at = NOW(),
+	updated_at = NOW()
+WHERE task_id = $1
+  AND status IN ('accepted', 'queued')
+  AND worker_id = ''
+  AND heartbeat_at IS NULL
+  AND request_dispatched_at IS NULL
+  AND finished_at IS NULL
+`
+	requeueClaimedSQL = `
+UPDATE tasks
+SET status = 'queued',
+	updated_at = NOW()
+WHERE task_id = $1
+  AND status = 'running'
+  AND worker_id = $2
+  AND request_dispatched_at IS NULL
+  AND finished_at IS NULL
+`
+	claimRecoverySQL = `
+UPDATE tasks
+SET status = 'running',
+	worker_id = $6,
+	heartbeat_at = NOW(),
+	updated_at = NOW()
+WHERE task_id = $1
+  AND status = $2
+  AND updated_at = $3
+  AND request_dispatched_at IS NOT DISTINCT FROM $4
+  AND heartbeat_at IS NOT DISTINCT FROM $5
+  AND worker_id = $7
+  AND finished_at IS NULL
 `
 	markRunningSQL = `
 UPDATE tasks
@@ -67,12 +114,20 @@ SET status = 'running',
 	heartbeat_at = $3,
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'queued'
+  AND worker_id IN ('', $4)
+  AND request_dispatched_at IS NULL
+  AND finished_at IS NULL
 `
 	markRequestDispatchedSQL = `
 UPDATE tasks
 SET request_dispatched_at = $2,
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'running'
+  AND worker_id = $3
+  AND request_dispatched_at IS NULL
+  AND finished_at IS NULL
 `
 	updateHeartbeatSQL = `
 UPDATE tasks
@@ -80,6 +135,7 @@ SET heartbeat_at = $2,
 	updated_at = NOW()
 WHERE task_id = $1
   AND status = 'running'
+  AND worker_id = $3
   AND finished_at IS NULL
 `
 	finishSucceededSQL = `
@@ -92,6 +148,9 @@ SET status = 'succeeded',
 	finished_at = NOW(),
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'running'
+  AND worker_id = $3
+  AND request_dispatched_at IS NOT NULL
   AND finished_at IS NULL
 `
 	finishFailedSQL = `
@@ -103,6 +162,8 @@ SET status = 'failed',
 	finished_at = NOW(),
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'running'
+  AND worker_id = $4
   AND finished_at IS NULL
 `
 	markUncertainSQL = `
@@ -114,9 +175,13 @@ SET status = 'uncertain',
 	finished_at = NOW(),
 	updated_at = NOW()
 WHERE task_id = $1
+  AND status = 'running'
+  AND worker_id = $4
+  AND request_dispatched_at IS NOT NULL
   AND finished_at IS NULL
 `
 	markDispatchedRunningUncertainSQL = `
+WITH forced AS (
 UPDATE tasks
 SET status = 'uncertain',
 	error_code = $1,
@@ -125,8 +190,12 @@ SET status = 'uncertain',
 	finished_at = NOW(),
 	updated_at = NOW()
 WHERE status = 'running'
+  AND worker_id LIKE $3
   AND finished_at IS NULL
   AND request_dispatched_at IS NOT NULL
+RETURNING task_id, owner_hash
+)
+SELECT task_id FROM forced WHERE owner_hash LIKE $4
 `
 	getTaskByIDSQL = `
 SELECT
@@ -217,7 +286,7 @@ WHERE owner_hash = $1
 ORDER BY created_at DESC, task_id DESC
 LIMIT $5
 `
-	findRecoverableTasksSQL = `
+	recoverableTasksSQL = `
 SELECT
 	t.task_id,
 	t.status,
@@ -239,8 +308,8 @@ SELECT
 	(tp.task_id IS NOT NULL) AS has_payload
 FROM tasks t
 LEFT JOIN task_payloads tp ON tp.task_id = t.task_id
-	WHERE
-		t.status IN ('accepted', 'queued')
+	WHERE (
+		(t.status IN ('accepted', 'queued') AND t.updated_at < $1)
 		OR (
 			t.status = 'running'
 			AND (
@@ -248,9 +317,17 @@ LEFT JOIN task_payloads tp ON tp.task_id = t.task_id
 				OR t.heartbeat_at < $1
 			)
 		)
-	ORDER BY t.created_at ASC
+	)
+	`
+	recoveryOrderSQL = `
+	ORDER BY t.created_at ASC, t.task_id ASC
 	LIMIT $2
 	`
+	findRecoverableTasksSQL = recoverableTasksSQL + recoveryOrderSQL
+	recoveryWithoutGrantSQL = recoverableTasksSQL + `
+	AND (t.created_at, t.task_id) > ($3, $4)
+	AND NOT (t.request_dispatched_at IS NULL AND t.owner_hash LIKE $5)
+	` + recoveryOrderSQL
 	deleteExpiredTasksBatchSQL = `
 WITH victims AS (
 	SELECT task_id
@@ -286,7 +363,8 @@ WHERE tp.task_id = victims.task_id
 )
 
 func NewRepository(db dbBeginner) *Repository {
-	return &Repository{db: db}
+	// 同机滚动重启也必须区分两个进程的执行权。
+	return &Repository{db: db, instance: rand.Text() + ":"}
 }
 
 func (r *Repository) CreateAcceptedTask(ctx context.Context, task *domain.Task, payload *domain.TaskPayload) error {
@@ -319,7 +397,8 @@ func (r *Repository) CreateAcceptedTask(ctx context.Context, task *domain.Task, 
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit create accepted task tx: %w", err)
+		// COMMIT 的回包丢失时，两张表可能已落库，扫描器仍可按原单接手。
+		return fmt.Errorf("%w: %w", ErrAdmissionUnknown, err)
 	}
 	return nil
 }
@@ -328,40 +407,49 @@ func (r *Repository) MarkQueued(ctx context.Context, taskID string) error {
 	return execAffectingOne(ctx, r.db, markQueuedSQL, taskID)
 }
 
+func (r *Repository) FailSubmission(ctx context.Context, taskID, code, message string) error {
+	return execAffectingOne(ctx, r.db, failSubmissionSQL, taskID, code, message)
+}
+
+func (r *Repository) RequeueClaimed(ctx context.Context, taskID string) error {
+	return execAffectingOne(ctx, r.db, requeueClaimedSQL, taskID, r.instance+RecoveryWorkerID)
+}
+
 func (r *Repository) MarkRunning(ctx context.Context, taskID, workerID string, heartbeatAt time.Time) error {
-	return execAffectingOne(ctx, r.db, markRunningSQL, taskID, workerID, heartbeatAt)
+	return execAffectingOne(ctx, r.db, markRunningSQL, taskID, r.instance+workerID, heartbeatAt, r.instance+RecoveryWorkerID)
 }
 
-func (r *Repository) MarkRequestDispatched(ctx context.Context, taskID string, dispatchedAt time.Time) error {
-	return execAffectingOne(ctx, r.db, markRequestDispatchedSQL, taskID, dispatchedAt)
+func (r *Repository) MarkRequestDispatched(ctx context.Context, taskID, workerID string, dispatchedAt time.Time) error {
+	return execAffectingOne(ctx, r.db, markRequestDispatchedSQL, taskID, dispatchedAt, r.instance+workerID)
 }
 
-func (r *Repository) UpdateHeartbeat(ctx context.Context, taskID string, heartbeatAt time.Time) error {
-	return execAffectingOne(ctx, r.db, updateHeartbeatSQL, taskID, heartbeatAt)
+func (r *Repository) UpdateHeartbeat(ctx context.Context, taskID, workerID string, heartbeatAt time.Time) error {
+	return execAffectingOne(ctx, r.db, updateHeartbeatSQL, taskID, heartbeatAt, r.instance+workerID)
 }
 
-func (r *Repository) FinishSucceeded(ctx context.Context, taskID string, summary *domain.ResultSummary) error {
+func (r *Repository) FinishSucceeded(ctx context.Context, taskID, workerID string, summary *domain.ResultSummary) error {
 	summaryJSON, err := json.Marshal(summary)
 	if err != nil {
 		return fmt.Errorf("marshal success summary: %w", err)
 	}
-	return execAffectingOne(ctx, r.db, finishSucceededSQL, taskID, summaryJSON)
+	return execAffectingOne(ctx, r.db, finishSucceededSQL, taskID, summaryJSON, r.instance+workerID)
 }
 
-func (r *Repository) FinishFailed(ctx context.Context, taskID, errorCode, errorMessage string) error {
-	return execAffectingOne(ctx, r.db, finishFailedSQL, taskID, errorCode, errorMessage)
+func (r *Repository) FinishFailed(ctx context.Context, taskID, workerID, errorCode, errorMessage string) error {
+	return execAffectingOne(ctx, r.db, finishFailedSQL, taskID, errorCode, errorMessage, r.instance+workerID)
 }
 
-func (r *Repository) MarkUncertain(ctx context.Context, taskID, errorCode, errorMessage string) error {
-	return execAffectingOne(ctx, r.db, markUncertainSQL, taskID, errorCode, errorMessage)
+func (r *Repository) MarkUncertain(ctx context.Context, taskID, workerID, errorCode, errorMessage string) error {
+	return execAffectingOne(ctx, r.db, markUncertainSQL, taskID, errorCode, errorMessage, r.instance+workerID)
 }
 
-func (r *Repository) MarkDispatchedRunningUncertain(ctx context.Context, errorCode, errorMessage string) (int64, error) {
-	tag, err := r.db.Exec(ctx, markDispatchedRunningUncertainSQL, errorCode, errorMessage)
+// 只回传本次抢到终态的受管任务，避免覆盖其他实例或正常完成的结果。
+func (r *Repository) MarkDispatchedRunningUncertain(ctx context.Context, errorCode, errorMessage string) ([]string, error) {
+	rows, err := r.db.Query(ctx, markDispatchedRunningUncertainSQL, errorCode, errorMessage, r.instance+"%", parenttask.OwnerPrefix+"%")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return tag.RowsAffected(), nil
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func (r *Repository) GetTaskByID(ctx context.Context, taskID string) (*domain.Task, error) {
@@ -479,8 +567,17 @@ func (r *Repository) ListTasksByOwner(ctx context.Context, ownerHash string, sin
 	return items, nil
 }
 
+// 按最后活动时间复查。出队后读库短暂失败的任务无需重启即可恢复。
 func (r *Repository) FindRecoverableTasks(ctx context.Context, staleBefore time.Time, limit int) ([]RecoverableTask, error) {
-	rows, err := r.db.Query(ctx, findRecoverableTasksSQL, staleBefore, limit)
+	return r.findRecoveryCandidates(ctx, findRecoverableTasksSQL, staleBefore, limit)
+}
+
+func (r *Repository) FindRecoveryWithoutGrant(ctx context.Context, staleBefore time.Time, after *domain.Task, limit int) ([]RecoverableTask, error) {
+	return r.findRecoveryCandidates(ctx, recoveryWithoutGrantSQL, staleBefore, limit, after.CreatedAt, after.ID, parenttask.OwnerPrefix+"%")
+}
+
+func (r *Repository) findRecoveryCandidates(ctx context.Context, query string, args ...any) ([]RecoverableTask, error) {
+	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("find recoverable tasks: %w", err)
 	}
@@ -498,6 +595,15 @@ func (r *Repository) FindRecoverableTasks(ctx context.Context, staleBefore time.
 		return nil, fmt.Errorf("iterate recoverable tasks: %w", rows.Err())
 	}
 	return items, nil
+}
+
+// 多实例可能同时看到同一快照。只有未被心跳、派发或其他恢复操作改动的任务才能接手。
+func (r *Repository) ClaimRecovery(ctx context.Context, task *domain.Task) (bool, error) {
+	tag, err := r.db.Exec(ctx, claimRecoverySQL, task.ID, task.Status, task.UpdatedAt, task.RequestDispatchedAt, task.HeartbeatAt, r.instance+RecoveryWorkerID, task.WorkerID)
+	if err != nil {
+		return false, fmt.Errorf("claim task recovery: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (r *Repository) DeleteExpiredTasksBatch(ctx context.Context, finishedBefore time.Time, limit int) (int64, error) {
