@@ -591,6 +591,7 @@ ghcr.io/<owner>/banana-async-gateway
 
 - `main` 分支推送：
   - `main`
+  - `latest`
   - `sha-<shortsha>`
 - `v1.2.3` 这类 tag 推送：
   - `v1.2.3`
@@ -609,12 +610,11 @@ ghcr.io/<owner>/banana-async-gateway
 
 - 开发 / 自测环境优先使用 `main`
   - 适合跟随 `main` 主线最新代码验证
+- `latest` 会随 `main` 分支推送更新，也会在推送 `v*` 正式版本 tag 时更新
 - 灰度 / 回归环境优先使用 `sha-<shortsha>`
   - 适合锁定单次构建产物，便于追踪和回滚
 - 正式环境优先使用 `v1.2.3` 这类显式版本 tag
-  - 只有推送 `v*` tag 时才会刷新 `latest`
-- 不要把 `latest` 视为“最新主线”
-  - 在当前 workflow 里，`latest` 表示最近一次正式打 tag 的版本，不等于当前 `main`
+- `latest` 适合跟随默认发布；需要固定版本时使用明确的版本 tag
 
 当前镜像架构：
 
